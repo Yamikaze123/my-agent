@@ -1,14 +1,17 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockRunCode = vi.fn();
 const mockKill = vi.fn().mockResolvedValue(undefined);
 const mockCreate = vi.fn();
 
 vi.mock("@e2b/code-interpreter", () => ({
+  ALL_TRAFFIC: "0.0.0.0/0",
   Sandbox: { create: mockCreate },
 }));
 
 const { runPythonCodeTool } = await import("@/mastra/tools/run-python-code");
+const { createMastraRequestContext, resolvePermissionContext } =
+  await import("@/mastra/security/permission-context");
 
 type ToolOutput = {
   stdout: string;
@@ -18,7 +21,13 @@ type ToolOutput = {
 };
 
 async function execute(code: string): Promise<ToolOutput> {
-  const result = await runPythonCodeTool.execute!({ code }, {});
+  const permissionContext = resolvePermissionContext(
+    new Request("http://localhost/api/chat"),
+  ).permissionContext;
+  const result = await runPythonCodeTool.execute!(
+    { code },
+    { requestContext: createMastraRequestContext(permissionContext) },
+  );
   return result as ToolOutput;
 }
 
@@ -47,9 +56,29 @@ function setupSandbox(execution: ReturnType<typeof makeExecution>) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv("E2B_SANDBOX_TEMPLATE", "");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("runPythonCodeTool", () => {
+  it("fails closed without a validated RequestContext", async () => {
+    await expect(
+      runPythonCodeTool.execute!({ code: "print('blocked')" }, {}),
+    ).rejects.toThrow(/Unauthorized/);
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it("blocks unsafe code before creating a sandbox", async () => {
+    const result = await execute("import subprocess\nsubprocess.run(['id'])");
+
+    expect(result.success).toBe(false);
+    expect(result.stderr).toContain("blocked");
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
   describe("successful execution", () => {
     it("returns stdout from code output", async () => {
       setupSandbox(makeExecution({ stdout: ["hello world"] }));
@@ -122,7 +151,7 @@ describe("runPythonCodeTool", () => {
       expect(modelOutput.value.stderr).toContain("[truncated");
     });
 
-    it("always installs analysis dependencies before running user code", async () => {
+    it("installs analysis dependencies on the stock image before running user code", async () => {
       setupSandbox(makeExecution({}));
 
       await execute("import yfinance");
@@ -138,6 +167,47 @@ describe("runPythonCodeTool", () => {
         timeoutMs: 45_000,
         requestTimeoutMs: 30_000,
       });
+      expect(mockCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          network: expect.objectContaining({
+            allowPublicTraffic: false,
+            allowOut: expect.arrayContaining([
+              "query1.finance.yahoo.com",
+              "pypi.org",
+              "files.pythonhosted.org",
+            ]),
+            denyOut: ["0.0.0.0/0"],
+          }),
+        }),
+      );
+    });
+
+    it("skips the install step and PyPI hosts when a prebuilt template is configured", async () => {
+      vi.stubEnv("E2B_SANDBOX_TEMPLATE", "finance-analysis:v1");
+      mockRunCode.mockResolvedValueOnce(makeExecution({ stdout: ["ok"] }));
+      mockCreate.mockResolvedValue({ runCode: mockRunCode, kill: mockKill });
+
+      const result = await execute("import yfinance; print('ok')");
+
+      expect(result.success).toBe(true);
+      expect(result.stdout).toBe("ok");
+      // Only the user's code runs; no dependency install round trip.
+      expect(mockRunCode).toHaveBeenCalledOnce();
+      expect(mockRunCode.mock.calls[0][0]).toContain("print('ok')");
+      expect(mockCreate).toHaveBeenCalledWith(
+        "finance-analysis:v1",
+        expect.objectContaining({
+          network: expect.objectContaining({
+            allowPublicTraffic: false,
+            denyOut: ["0.0.0.0/0"],
+          }),
+        }),
+      );
+      const allowOut = mockCreate.mock.calls[0][1].network.allowOut as string[];
+      expect(allowOut).toContain("query1.finance.yahoo.com");
+      expect(allowOut).not.toContain("pypi.org");
+      expect(allowOut).not.toContain("files.pythonhosted.org");
+      expect(mockKill).toHaveBeenCalledOnce();
     });
 
     it("returns an installation error without running user code", async () => {
@@ -175,6 +245,32 @@ describe("runPythonCodeTool", () => {
       const result = await execute("print(x)");
 
       expect(result.success).toBe(false);
+    });
+
+    it("recovers from provider-escaped multiline Python source", async () => {
+      mockRunCode
+        .mockResolvedValueOnce(makeExecution({}))
+        .mockResolvedValueOnce(
+          makeExecution({
+            error: {
+              name: "SyntaxError",
+              value: "unexpected character after line continuation character",
+              traceback: "Traceback...",
+            },
+          }),
+        )
+        .mockResolvedValueOnce(makeExecution({ stdout: ["recovered"] }));
+      mockCreate.mockResolvedValue({ runCode: mockRunCode, kill: mockKill });
+
+      const escapedCode = "import pandas as pd\\nprint('recovered')";
+      const result = await execute(escapedCode);
+
+      expect(result.success).toBe(true);
+      expect(result.stdout).toBe("recovered");
+      expect(mockRunCode).toHaveBeenCalledTimes(3);
+      expect(mockRunCode.mock.calls[2][0]).toBe(
+        "import pandas as pd\nprint('recovered')",
+      );
     });
 
     it("formats stderr from execution error fields", async () => {
@@ -243,6 +339,9 @@ describe("runPythonCodeTool", () => {
     it("has required tool metadata", () => {
       expect(runPythonCodeTool.id).toBe("run-python-code");
       expect(runPythonCodeTool.description).toBeTruthy();
+      expect(runPythonCodeTool.description).toContain(
+        "Never pass a DataFrame to pd.to_numeric",
+      );
     });
   });
 });

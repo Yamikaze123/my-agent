@@ -1,18 +1,96 @@
 import { handleChatStream } from "@mastra/ai-sdk";
-import { toAISdkV5Messages } from "@mastra/ai-sdk/ui";
-import { createUIMessageStreamResponse } from "ai";
-import { mastra } from "@/mastra";
+import { toAISdkMessages } from "@mastra/ai-sdk/ui";
+import { createUIMessageStreamResponse, type UIMessage } from "ai";
 import { NextResponse } from "next/server";
-import { randomUUID } from "crypto";
+import { MAX_AGENT_STEPS } from "@/mastra/config";
+import {
+  CHAT_LIMITS,
+  CHAT_POLICY_VERSION,
+  ChatGuardrailError,
+  redactChatMessages,
+  redactSensitiveText,
+  selectLatestUserMessage,
+  validateChatRequest,
+} from "@/mastra/security/chat-policy";
+import {
+  AuthorizationError,
+  ConfigurationError,
+  clearCookieHeader,
+  cookieHeader,
+  createMastraRequestContext,
+  requirePermission,
+  resolvePermissionContext,
+  rotateThread,
+  sessionCookieName,
+  threadCookieName,
+} from "@/mastra/security/permission-context";
+import {
+  enforceRateLimit,
+  rateLimitResponse,
+} from "@/mastra/security/rate-limit";
 
-const RESOURCE_ID = "data-analysis-chat";
-const THREAD_COOKIE = "thread_id";
-const MAX_AGENT_STEPS = 3;
-const MAX_COMPLETION_TOKENS = 1_200;
+// Comparison requests can require a complete data-fetching, validation,
+// statistics, and plotting script. Keep enough room for the tool arguments so
+// the stream does not end while a tool call is still being assembled.
+const MAX_OUTPUT_TOKENS = 3_000;
 const MAX_MODEL_RETRIES = 0;
+// Server memory is the only source of conversation history for the model.
+const MEMORY_HISTORY_MESSAGES = 12;
 const MAX_HISTORY_OUTPUT_LENGTH = 8_000;
 
 type JsonRecord = Record<string, unknown>;
+type MastraInstance = (typeof import("@/mastra"))["mastra"];
+
+async function loadMastra(): Promise<MastraInstance> {
+  return (await import("@/mastra")).mastra;
+}
+
+const AUTHORIZATION_FIELDS = new Set([
+  "agent",
+  "agentId",
+  "dataset",
+  "datasetId",
+  "permission",
+  "permissions",
+  "permissionContext",
+  "principal",
+  "principalId",
+  "resource",
+  "resourceId",
+  "run",
+  "runId",
+  "tenant",
+  "tenantId",
+  "thread",
+  "threadId",
+  "user",
+  "userId",
+  "permittedActions",
+  "datasetScope",
+  "runScope",
+  "approval",
+  "approvalState",
+  "risk",
+  "ownerResourceId",
+  "scope",
+  "model",
+  "modelId",
+  "tools",
+  "toolChoice",
+  "maxSteps",
+  "maxTokens",
+  "maxOutputTokens",
+  "temperature",
+  "topP",
+  "topK",
+  "system",
+  "instructions",
+  "providerOptions",
+  "modelSettings",
+  "requestContext",
+  "memory",
+  "headers",
+]);
 
 function truncateForModel(value: string, maxLength: number): string {
   if (value.length <= maxLength) return value;
@@ -60,8 +138,8 @@ function compactMessagePart(part: unknown): unknown {
   return record;
 }
 
-function compactMessages(messages: unknown): unknown {
-  if (!Array.isArray(messages)) return messages;
+function compactMessages(messages: unknown): UIMessage[] {
+  if (!Array.isArray(messages)) return [];
 
   return messages.map((message) => {
     if (typeof message !== "object" || message === null) return message;
@@ -75,7 +153,7 @@ function compactMessages(messages: unknown): unknown {
     }
 
     return record;
-  });
+  }) as UIMessage[];
 }
 
 function errorText(error: unknown): string {
@@ -100,62 +178,225 @@ function formatStreamError(error: unknown): string {
     return "The analysis reached the model provider's token rate limit after the tool step. The provider should reset the limit shortly; please retry the summary in about a minute. The Python execution itself was not the rate-limited operation.";
   }
 
-  console.error("Chat stream failed", errorText(error));
+  console.error("Chat stream failed", redactSensitiveText(errorText(error)));
   return "The analysis could not be completed. Please try again.";
 }
 
-function getThreadIdFromRequest(req: Request): string {
-  const cookieHeader = req.headers.get("cookie") || "";
-  const match = cookieHeader
-    .split(";")
-    .map((c) => c.trim())
-    .find((c) => c.startsWith(`${THREAD_COOKIE}=`));
-  return match?.split("=")[1] || randomUUID();
+function isRecord(value: unknown): value is JsonRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function setThreadCookie(response: Response, threadId: string): Response {
+function removeClientAuthorizationFields(value: unknown): JsonRecord {
+  if (!isRecord(value)) return {};
+
+  return Object.fromEntries(
+    Object.entries(value).filter(([key]) => !AUTHORIZATION_FIELDS.has(key)),
+  );
+}
+
+function guardrailResponse(error: ChatGuardrailError): Response {
+  return NextResponse.json(
+    {
+      error: error.userMessage,
+      code: error.code,
+      policyVersion: CHAT_POLICY_VERSION,
+    },
+    { status: error.status },
+  );
+}
+
+function appendAuthCookies(
+  response: Response,
+  request: Request,
+  resolved: ReturnType<typeof resolvePermissionContext>,
+): Response {
+  if (resolved.sessionCookie) {
+    response.headers.append(
+      "Set-Cookie",
+      cookieHeader(sessionCookieName, resolved.sessionCookie, request),
+    );
+  }
+  if (resolved.threadCookie) {
+    response.headers.append(
+      "Set-Cookie",
+      cookieHeader(threadCookieName, resolved.threadCookie, request),
+    );
+  }
+  return response;
+}
+
+function unauthorizedResponse(request: Request): Response {
+  const response = NextResponse.json(
+    { error: "Unauthorized session context." },
+    { status: 401, headers: { "Cache-Control": "no-store" } },
+  );
   response.headers.append(
     "Set-Cookie",
-    `${THREAD_COOKIE}=${threadId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 365}`,
+    clearCookieHeader(sessionCookieName, request),
+  );
+  response.headers.append(
+    "Set-Cookie",
+    clearCookieHeader(threadCookieName, request),
   );
   return response;
 }
 
-export async function POST(req: Request) {
-  const params = await req.json();
-  const threadId = getThreadIdFromRequest(req);
-  const modelSettings = { ...(params.modelSettings ?? {}) };
+function configurationResponse(): Response {
+  return NextResponse.json(
+    {
+      error:
+        "Chat security is not configured on the server. Set SESSION_SIGNING_SECRET and restart the application.",
+    },
+    { status: 503 },
+  );
+}
 
-  // The Azure deployment is backed by a newer model even though its deployment
-  // ID is "gpt-4o". Remove the generic setting because the OpenAI adapter maps
-  // it to max_tokens, which that deployment rejects.
-  delete modelSettings.maxOutputTokens;
+function requestTooLarge(): ChatGuardrailError {
+  return new ChatGuardrailError(
+    "message_too_large",
+    "That chat request is too large. Reload the page and try again.",
+    413,
+  );
+}
+
+/**
+ * Read the JSON body without buffering more than the request limit. A missing
+ * or understated Content-Length cannot bypass the cap because the stream is
+ * counted as it is read.
+ */
+async function readBoundedJson(request: Request): Promise<unknown> {
+  const maxBytes = CHAT_LIMITS.maxRequestBytes;
+  const contentLength = request.headers.get("content-length");
+  if (
+    contentLength !== null &&
+    /^\d+$/.test(contentLength) &&
+    Number(contentLength) > maxBytes
+  ) {
+    throw requestTooLarge();
+  }
+
+  if (!request.body) return JSON.parse("");
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        throw requestTooLarge();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+}
+
+/**
+ * Confirm that a stored thread, if one exists, belongs to the caller.
+ * Returns whether the thread exists: a signed thread ID is issued before the
+ * first message is saved, so "not stored yet" is a normal state.
+ */
+async function assertStoredThreadOwnership(
+  mastra: MastraInstance,
+  threadId: string,
+  resourceId: string,
+): Promise<boolean> {
+  const memory = await mastra.getAgentById("data-analysis-agent").getMemory();
+  if (!memory?.getThreadById) throw new AuthorizationError();
+
+  const thread = await memory.getThreadById({ threadId });
+  if (thread && thread.resourceId !== resourceId) {
+    throw new AuthorizationError();
+  }
+  return Boolean(thread);
+}
+
+export async function POST(req: Request) {
+  let resolved: ReturnType<typeof resolvePermissionContext>;
+  try {
+    resolved = resolvePermissionContext(req);
+    requirePermission(
+      createMastraRequestContext(resolved.permissionContext),
+      "chat:write",
+    );
+  } catch (error) {
+    if (error instanceof ConfigurationError) return configurationResponse();
+    if (error instanceof AuthorizationError) return unauthorizedResponse(req);
+    throw error;
+  }
+
+  const limit = enforceRateLimit(req, resolved, "chat:send");
+  if (!limit.allowed) return rateLimitResponse(limit);
+
+  // Validate the request before loading Mastra or touching storage, so a
+  // malformed or oversized body costs nothing beyond reading it.
+  let params: JsonRecord;
+  try {
+    const body = await readBoundedJson(req);
+    const validated = validateChatRequest(
+      selectLatestUserMessage(removeClientAuthorizationFields(body)),
+    );
+    // Only the newest validated user message is passed onward. History comes
+    // from server memory; AI SDK control, provider, scope, and arbitrary
+    // metadata fields remain server-owned.
+    params = { messages: validated.messages };
+  } catch (error) {
+    if (error instanceof ChatGuardrailError) return guardrailResponse(error);
+    return guardrailResponse(
+      new ChatGuardrailError(
+        "invalid_request",
+        "The chat request body is invalid.",
+        400,
+      ),
+    );
+  }
+
+  const mastra = await loadMastra();
+  try {
+    await assertStoredThreadOwnership(
+      mastra,
+      resolved.permissionContext.thread.id,
+      resolved.permissionContext.resource.id,
+    );
+  } catch (error) {
+    if (error instanceof ConfigurationError) return configurationResponse();
+    if (error instanceof AuthorizationError) return unauthorizedResponse(req);
+    throw error;
+  }
 
   const stream = await handleChatStream({
     mastra,
     agentId: "data-analysis-agent",
+    version: "v6",
     params: {
       ...params,
       messages: compactMessages(params.messages),
       maxSteps: MAX_AGENT_STEPS,
+      requestContext: createMastraRequestContext(resolved.permissionContext),
+      // maxOutputTokens is the provider-neutral cap; the OpenRouter provider
+      // maps it to max_tokens. Provider-specific options under another
+      // provider's key are ignored and so cannot enforce a limit here.
       modelSettings: {
-        ...modelSettings,
         maxRetries: MAX_MODEL_RETRIES,
-      },
-      providerOptions: {
-        ...params.providerOptions,
-        openai: {
-          ...params.providerOptions?.openai,
-          maxCompletionTokens: MAX_COMPLETION_TOKENS,
-        },
+        maxOutputTokens: MAX_OUTPUT_TOKENS,
       },
       memory: {
-        ...params.memory,
-        thread: threadId,
-        resource: RESOURCE_ID,
+        thread: resolved.permissionContext.thread.id,
+        resource: resolved.permissionContext.resource.id,
         options: {
-          ...params.memory?.options,
-          lastMessages: 8,
+          lastMessages: MEMORY_HISTORY_MESSAGES,
         },
       },
     },
@@ -166,30 +407,99 @@ export async function POST(req: Request) {
       typeof createUIMessageStreamResponse
     >[0]["stream"],
   });
-  return setThreadCookie(response, threadId);
+  return appendAuthCookies(response, req, resolved);
 }
 
 export async function GET(req: Request) {
-  const threadId = getThreadIdFromRequest(req);
+  let resolved: ReturnType<typeof resolvePermissionContext>;
+  try {
+    resolved = resolvePermissionContext(req);
+    requirePermission(
+      createMastraRequestContext(resolved.permissionContext),
+      "memory:read",
+    );
+  } catch (error) {
+    if (error instanceof ConfigurationError) return configurationResponse();
+    if (error instanceof AuthorizationError) return unauthorizedResponse(req);
+    throw error;
+  }
+
+  const limit = enforceRateLimit(req, resolved, "chat:read");
+  if (!limit.allowed) return rateLimitResponse(limit);
+
+  const mastra = await loadMastra();
+  let threadExists: boolean;
+  try {
+    threadExists = await assertStoredThreadOwnership(
+      mastra,
+      resolved.permissionContext.thread.id,
+      resolved.permissionContext.resource.id,
+    );
+  } catch (error) {
+    if (error instanceof ConfigurationError) return configurationResponse();
+    if (error instanceof AuthorizationError) return unauthorizedResponse(req);
+    throw error;
+  }
+
   const memory = await mastra.getAgentById("data-analysis-agent").getMemory();
   let response = null;
 
   try {
-    response = await memory?.recall({
-      threadId,
-      resourceId: RESOURCE_ID,
-    });
-  } catch {
-    console.log("No previous messages found.");
+    // Recall rejects a thread that has not been stored yet, so a new
+    // conversation is answered with an empty history without calling it.
+    response = threadExists
+      ? await memory?.recall({
+          threadId: resolved.permissionContext.thread.id,
+          resourceId: resolved.permissionContext.resource.id,
+        })
+      : null;
+  } catch (error) {
+    // The thread exists and is owned by the caller, so a failure here is a
+    // storage problem. Report it instead of presenting an empty
+    // conversation, which would look to the user like lost history.
+    console.error(
+      "Chat history could not be loaded",
+      redactSensitiveText(errorText(error)),
+    );
+    return appendAuthCookies(
+      NextResponse.json(
+        {
+          error:
+            "The conversation history could not be loaded. Please try again.",
+        },
+        { status: 503, headers: { "Cache-Control": "no-store" } },
+      ),
+      req,
+      resolved,
+    );
   }
 
-  const uiMessages = toAISdkV5Messages(response?.messages || []);
+  const uiMessages = toAISdkMessages(response?.messages || [], {
+    version: "v6",
+  });
 
-  const res = NextResponse.json(uiMessages);
-  return setThreadCookie(res, threadId);
+  const res = NextResponse.json(redactChatMessages(uiMessages as unknown[]));
+  return appendAuthCookies(res, req, resolved);
 }
 
-export async function DELETE() {
+export async function DELETE(request: Request) {
+  let resolved: ReturnType<typeof resolvePermissionContext>;
+  try {
+    resolved = rotateThread(resolvePermissionContext(request));
+    requirePermission(
+      createMastraRequestContext(resolved.permissionContext),
+      "chat:write",
+    );
+  } catch (error) {
+    if (error instanceof ConfigurationError) return configurationResponse();
+    if (error instanceof AuthorizationError)
+      return unauthorizedResponse(request);
+    throw error;
+  }
+
+  const limit = enforceRateLimit(request, resolved, "chat:read");
+  if (!limit.allowed) return rateLimitResponse(limit);
+
   const response = NextResponse.json({ success: true });
-  return setThreadCookie(response, randomUUID());
+  return appendAuthCookies(response, request, resolved);
 }

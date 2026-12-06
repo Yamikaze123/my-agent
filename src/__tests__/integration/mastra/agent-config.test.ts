@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 
+vi.stubEnv("OPENROUTER_API_KEY", "test-api-key");
+
 vi.mock("@/mastra/storage", () => ({
   storage: {},
   memory: {
@@ -7,12 +9,6 @@ vi.mock("@/mastra/storage", () => ({
     saveMessages: vi.fn(),
     recall: vi.fn(),
   },
-}));
-
-vi.mock("@openrouter/ai-sdk-provider", () => ({
-  createOpenRouter: vi.fn(() => ({
-    chat: vi.fn(() => ({ modelId: "tencent/hy3-preview:free" })),
-  })),
 }));
 
 const { dataAnalysisAgent } =
@@ -53,10 +49,31 @@ describe("dataAnalysisAgent configuration", () => {
   it("includes resilient financial data retrieval guidance", async () => {
     const instructions = await dataAnalysisAgent.getInstructions();
 
+    expect(instructions).toContain(
+      "Use yfinance as the primary finance connector for ordinary user requests",
+    );
+    expect(instructions).toContain(
+      "Never silently substitute the fixture for ordinary market-data requests",
+    );
+    expect(instructions).toContain(
+      "call get-finance-fixture with an empty object ({})",
+    );
+    expect(instructions).toContain(
+      "Never invent fixture tickers such as AAA, BBB, or CCC",
+    );
+    expect(instructions).toContain("do not repeat the same arguments");
     expect(instructions).toContain("threads=False");
     expect(instructions).toContain("yf.Ticker(ticker).history");
     expect(instructions).toContain("all-NaN");
-    expect(instructions).toContain("Do not use one multi-ticker yf.download call");
+    expect(instructions).toContain(
+      "Never pass a DataFrame or two-dimensional array to pd.to_numeric",
+    );
+    expect(instructions).toContain(
+      "arg must be a list, tuple, 1-d array, or Series",
+    );
+    expect(instructions).toContain(
+      "Do not use one multi-ticker yf.download call",
+    );
     expect(instructions).toContain("timeout=15");
   });
 });
